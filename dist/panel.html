@@ -28,6 +28,15 @@
             <div id="sqlEditor" class="sql-editor"><textarea id="sqlInput" spellcheck="false">SELECT 1;</textarea></div>
             <div class="results-heading"><strong>Results</strong><div class="result-actions"><span id="resultMeta" class="muted">Run a query to see results</span><button id="clearFilters" class="ghost hidden">Clear filters</button><button id="exportCsv" class="ghost" disabled>CSV</button><button id="exportJson" class="ghost" disabled>JSON</button></div></div>
             <div id="queryResults" class="results"><div class="empty-state">Query results will appear here.</div></div>
+            <div id="resultsFooter" class="results-footer">
+              <span id="pageRange" class="muted">0 rows</span>
+              <div class="result-actions">
+                <label class="page-size">Rows <select id="pageSize"><option value="25">25</option><option value="50">50</option><option value="100" selected>100</option><option value="250">250</option><option value="500">500</option></select></label>
+                <button id="prevPage" class="ghost" disabled>‹ Prev</button>
+                <span id="pageInfo" class="muted">Page 1 / 1</span>
+                <button id="nextPage" class="ghost" disabled>Next ›</button>
+              </div>
+            </div>
           </section>
           <section id="redisTab" class="tab-content hidden">
             <div class="console-help">Run Redis commands such as <code>INFO</code>, <code>SCAN 0 MATCH user:* COUNT 100</code> or <code>GET my:key</code>.</div>
@@ -69,6 +78,15 @@
       <div id="filterTitle" class="filter-title">Filter column</div>
       <input id="filterValue" placeholder="Value to match" autocomplete="off"/>
       <div class="filter-actions"><button type="button" id="filterClear" class="ghost">Clear</button><button type="button" id="filterApply" class="primary">Apply</button></div>
+    </div>
+    <div id="rowEditBackdrop" class="modal-backdrop hidden">
+      <form id="rowEditForm" class="modal">
+        <div class="modal-header"><div><div class="eyebrow">EDIT ROW</div><h2 id="rowEditTitle">Edit row</h2></div><button type="button" id="closeRowEdit" class="icon-button">✕</button></div>
+        <p id="rowEditNote" class="hint"></p>
+        <div id="rowEditFields" class="row-edit-fields"></div>
+        <div class="modal-actions"><button type="button" id="cancelRowEdit" class="secondary">Cancel</button><button type="submit" class="primary">Save changes</button></div>
+        <div id="rowEditError" class="form-error"></div>
+      </form>
     </div>
     <div id="toast" class="toast hidden"></div>
   </div>

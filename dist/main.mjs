@@ -110465,6 +110465,138 @@ async function listTree(orca, c) {
   }
   return [];
 }
+function quoteId(type, name) {
+  const value = String(name);
+  if (type === "mysql") return `\`${value.replace(/`/g, "``")}\``;
+  if (type === "mssql") return `[${value.replace(/]/g, "]]")}]`;
+  return `"${value.replace(/"/g, '""')}"`;
+}
+function targetTable(type, schema, table) {
+  const name = quoteId(type, table);
+  return schema ? `${quoteId(type, schema)}.${name}` : name;
+}
+function readTarget(input) {
+  const table = assertText(input.table, "table name", 128);
+  const schema = input.schema ? assertText(input.schema, "schema name", 128) : null;
+  return { table, schema };
+}
+function readColumnValues(value, field) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid ${field}`);
+  const entries = Object.entries(value);
+  if (!entries.length || entries.length > 200) throw new Error(`Invalid ${field}`);
+  for (const [key] of entries) assertText(key, `${field} column`, 128);
+  return entries;
+}
+async function tableInfo(orca, c, input) {
+  const { table, schema } = readTarget(input);
+  if (c.type === "postgres") {
+    const pool = await getPg(orca, c);
+    const cols = await pool.query(`SELECT column_name AS name FROM information_schema.columns WHERE table_name = $1 AND ($2::text IS NULL OR table_schema = $2) ORDER BY ordinal_position`, [table, schema]);
+    const pk = await pool.query(`SELECT kcu.column_name AS name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = $1 AND ($2::text IS NULL OR tc.table_schema = $2) ORDER BY kcu.ordinal_position`, [table, schema]);
+    return { columns: cols.rows.map((r) => r.name), primaryKey: pk.rows.map((r) => r.name) };
+  }
+  if (c.type === "mysql") {
+    const db = await getMysql(orca, c);
+    try {
+      const [cols] = await db.query(`SELECT column_name AS name FROM information_schema.columns WHERE table_name = ? AND table_schema = COALESCE(?, DATABASE()) ORDER BY ordinal_position`, [table, schema]);
+      const [pk] = await db.query(`SELECT kcu.column_name AS name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = ? AND tc.table_schema = COALESCE(?, DATABASE()) ORDER BY kcu.ordinal_position`, [table, schema]);
+      return { columns: cols.map((r) => r.name), primaryKey: pk.map((r) => r.name) };
+    } finally {
+      await db.end();
+    }
+  }
+  if (c.type === "mssql") {
+    const pool = await getMssql(orca, c);
+    const filter = schema ? " AND TABLE_SCHEMA = @schema" : "";
+    const colsRequest = pool.request().input("table", table);
+    if (schema) colsRequest.input("schema", schema);
+    const cols = await colsRequest.query(`SELECT COLUMN_NAME AS name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @table${filter} ORDER BY ORDINAL_POSITION`);
+    const pkRequest = pool.request().input("table", table);
+    if (schema) pkRequest.input("schema", schema);
+    const pkFilter = schema ? " AND tc.TABLE_SCHEMA = @schema" : "";
+    const pk = await pkRequest.query(`SELECT kcu.COLUMN_NAME AS name FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA AND tc.TABLE_NAME = kcu.TABLE_NAME WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_NAME = @table${pkFilter} ORDER BY kcu.ORDINAL_POSITION`);
+    return { columns: cols.recordset.map((r) => r.name), primaryKey: pk.recordset.map((r) => r.name) };
+  }
+  if (c.type === "sqlite") {
+    const db = await getSqlite(c, true);
+    try {
+      const rows = db.prepare(`PRAGMA table_info(${quoteId("sqlite", table)})`).all();
+      return { columns: rows.map((r) => r.name), primaryKey: rows.filter((r) => Number(r.pk) > 0).sort((a, b) => Number(a.pk) - Number(b.pk)).map((r) => r.name) };
+    } finally {
+      db.close();
+    }
+  }
+  throw new Error("Row editing is not available for this connection type.");
+}
+async function updateRow(orca, c, input) {
+  const { table, schema } = readTarget(input);
+  const valueEntries = readColumnValues(input.values, "values");
+  const keyEntries = readColumnValues(input.key, "row key");
+  const target = targetTable(c.type, schema, table);
+  const q = (name) => quoteId(c.type, name);
+  if (c.type === "postgres") {
+    const params = [];
+    const setSql = valueEntries.map(([col, value]) => value === null ? `${q(col)} = NULL` : `${q(col)} = $${params.push(value)}`).join(", ");
+    const whereSql = keyEntries.map(([col, value]) => value === null ? `${q(col)} IS NULL` : `${q(col)} = $${params.push(value)}`).join(" AND ");
+    const result = await (await getPg(orca, c)).query(`UPDATE ${target} SET ${setSql} WHERE ${whereSql}`, params);
+    return { rowCount: Number(result.rowCount || 0) };
+  }
+  if (c.type === "mysql") {
+    const params = [];
+    const setSql = valueEntries.map(([col, value]) => {
+      if (value === null) return `${q(col)} = NULL`;
+      params.push(value);
+      return `${q(col)} = ?`;
+    }).join(", ");
+    const whereSql = keyEntries.map(([col, value]) => {
+      if (value === null) return `${q(col)} IS NULL`;
+      params.push(value);
+      return `${q(col)} = ?`;
+    }).join(" AND ");
+    const db = await getMysql(orca, c);
+    try {
+      const [result] = await db.query(`UPDATE ${target} SET ${setSql} WHERE ${whereSql}`, params);
+      return { rowCount: Number(result.affectedRows || 0) };
+    } finally {
+      await db.end();
+    }
+  }
+  if (c.type === "mssql") {
+    const request = (await getMssql(orca, c)).request();
+    let n = 0;
+    const param = (value) => {
+      const name = `p${++n}`;
+      request.input(name, value);
+      return `@${name}`;
+    };
+    const setSql = valueEntries.map(([col, value]) => value === null ? `${q(col)} = NULL` : `${q(col)} = ${param(value)}`).join(", ");
+    const whereSql = keyEntries.map(([col, value]) => value === null ? `${q(col)} IS NULL` : `${q(col)} = ${param(value)}`).join(" AND ");
+    const result = await request.query(`UPDATE ${target} SET ${setSql} WHERE ${whereSql}`);
+    const affected = Array.isArray(result.rowsAffected) ? result.rowsAffected.reduce((sum, value) => sum + Number(value || 0), 0) : 0;
+    return { rowCount: affected };
+  }
+  if (c.type === "sqlite") {
+    const params = [];
+    const setSql = valueEntries.map(([col, value]) => {
+      if (value === null) return `${q(col)} = NULL`;
+      params.push(value);
+      return `${q(col)} = ?`;
+    }).join(", ");
+    const whereSql = keyEntries.map(([col, value]) => {
+      if (value === null) return `${q(col)} IS NULL`;
+      params.push(value);
+      return `${q(col)} = ?`;
+    }).join(" AND ");
+    const db = await getSqlite(c);
+    try {
+      const result = db.prepare(`UPDATE ${target} SET ${setSql} WHERE ${whereSql}`).run(...params);
+      return { rowCount: Number(result.changes || 0) };
+    } finally {
+      db.close();
+    }
+  }
+  throw new Error("Row editing is not available for this connection type.");
+}
 async function redisCommand(orca, c, args) {
   if (!Array.isArray(args) || !args.length || args.length > 100) throw new Error("Invalid Redis command");
   const safeArgs = args.map((v) => String(v).slice(0, 1e4));
@@ -110539,6 +110671,16 @@ async function activate(orca) {
     const c = (await readConnections(orca)).find((x) => x.id === id);
     if (!c) throw new Error("Connection not found");
     return await querySql(orca, c, sql);
+  });
+  handle(orca, "database.tableInfo", async (input) => {
+    const c = (await readConnections(orca)).find((x) => x.id === input.id);
+    if (!c) throw new Error("Connection not found");
+    return await tableInfo(orca, c, input);
+  });
+  handle(orca, "database.update", async (input) => {
+    const c = (await readConnections(orca)).find((x) => x.id === input.id);
+    if (!c) throw new Error("Connection not found");
+    return await updateRow(orca, c, input);
   });
   handle(orca, "redis.command", async ({ id, command }) => {
     const c = (await readConnections(orca)).find((x) => x.id === id);

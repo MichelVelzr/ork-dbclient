@@ -6,7 +6,7 @@ import { autocompletion } from '@codemirror/autocomplete';
 import './panel.css';
 
 const $ = (id) => document.getElementById(id);
-const state = { connections: [], active: null, editor: null, editId: null, pendingDelete: null, objects: [], lastResult: null, baseSql: null, filters: [], applyingFilter: false, filterColumn: null, sqlLanguage: new Compartment() };
+const state = { connections: [], active: null, editor: null, editId: null, pendingDelete: null, objects: [], lastResult: null, baseSql: null, filters: [], applyingFilter: false, filterColumn: null, page: 0, pageSize: 100, rerun: false, preservePage: false, rowEdit: null, sqlLanguage: new Compartment() };
 const FILTER_ICON = '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M1 2h14l-5.5 6.2V13L6.5 15V8.2L1 2z" fill="currentColor"/></svg>';
 const TYPES = { postgres: 'PostgreSQL', mysql: 'MySQL / MariaDB / Percona', mssql: 'Microsoft SQL Server', sqlite: 'SQLite', redis: 'Redis' };
 const orca = window.orca;
@@ -45,7 +45,7 @@ function showConnection() {
   }
 }
 async function selectConnection(id) {
-  state.active = id; state.baseSql = null; state.filters = []; closeFilterPopover(); renderConnections(); showConnection();
+  state.active = id; state.baseSql = null; state.filters = []; state.page = 0; closeFilterPopover(); closeRowEdit(); renderConnections(); showConnection();
   try { await loadObjects(); } catch (e) { notify(e.message, true); }
 }
 function activateTab(tab) {
@@ -68,7 +68,7 @@ function quoteIdent(name) {
 function sqlLiteral(value) { return `'${String(value).replace(/'/g, "''")}'`; }
 function scanTopLevel(sql) {
   const trailingPattern = /^(order\s+by|group\s+by|having|limit|offset|fetch|for|union|except|intersect|option)\b/i;
-  let depth = 0, whereIndex = -1, trailingIndex = -1, endsInLineComment = false;
+  let depth = 0, whereIndex = -1, trailingIndex = -1, fromIndex = -1, endsInLineComment = false;
   for (let i = 0; i < sql.length;) {
     const ch = sql[i];
     if (ch === "'" || ch === '"' || ch === '`') {
@@ -88,11 +88,35 @@ function scanTopLevel(sql) {
     if (depth === 0 && /[A-Za-z]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]))) {
       const rest = sql.slice(i);
       if (whereIndex < 0 && /^where\b/i.test(rest)) whereIndex = i;
+      if (fromIndex < 0 && /^from\b/i.test(rest)) fromIndex = i;
       if (trailingIndex < 0 && trailingPattern.test(rest)) trailingIndex = i;
     }
     i++;
   }
-  return { whereIndex, trailingIndex, endsInLineComment };
+  return { whereIndex, trailingIndex, fromIndex, endsInLineComment };
+}
+function parseFromTarget(sql) {
+  const { fromIndex } = scanTopLevel(String(sql || ''));
+  if (fromIndex < 0) return null;
+  let i = fromIndex + 4;
+  while (i < sql.length && /\s/.test(sql[i])) i++;
+  if (sql[i] === '(') return null;
+  const parts = [];
+  while (i < sql.length) {
+    while (i < sql.length && /\s/.test(sql[i])) i++;
+    const ch = sql[i];
+    let value = '';
+    if (ch === '"' || ch === '`') { const quote = ch; i++; while (i < sql.length) { if (sql[i] === quote) { if (sql[i + 1] === quote) { value += quote; i += 2; continue; } i++; break; } value += sql[i++]; } }
+    else if (ch === '[') { i++; while (i < sql.length) { if (sql[i] === ']') { if (sql[i + 1] === ']') { value += ']'; i += 2; continue; } i++; break; } value += sql[i++]; } }
+    else if (/[A-Za-z0-9_$#]/.test(ch)) { while (i < sql.length && /[A-Za-z0-9_$#]/.test(sql[i])) value += sql[i++]; }
+    else break;
+    parts.push(value);
+    while (i < sql.length && /\s/.test(sql[i])) i++;
+    if (sql[i] === '.') { i++; continue; }
+    break;
+  }
+  if (!parts.length) return null;
+  return { table: parts[parts.length - 1], schema: parts.length >= 2 ? parts[parts.length - 2] : null };
 }
 function buildFilteredSql() {
   const original = String(state.baseSql || '').trim();
@@ -147,18 +171,108 @@ function clearFilters() {
   state.applyingFilter = true;
   runQuery().finally(() => { state.applyingFilter = false; });
 }
-function renderResults(result) {
-  state.lastResult = result;
-  $('exportCsv').disabled = !(result.rows || []).length; $('exportJson').disabled = !(result.rows || []).length;
-  const root = $('queryResults');
+function pageCount(rows) { return Math.max(1, Math.ceil(rows.length / state.pageSize)); }
+function updateResultsFooter(result) {
+  const rows = result?.rows || [];
+  const total = rows.length;
+  const pages = pageCount(rows);
+  state.page = Math.min(state.page, pages - 1);
+  const start = state.page * state.pageSize;
+  const end = Math.min(start + state.pageSize, total);
+  $('pageRange').textContent = total ? `Rows ${start + 1}–${end} of ${total}` : '0 rows';
+  $('pageInfo').textContent = `Page ${state.page + 1} / ${pages}`;
+  $('prevPage').disabled = state.page <= 0;
+  $('nextPage').disabled = state.page >= pages - 1;
+  $('pageSize').value = String(state.pageSize);
+}
+function renderPage() {
+  const result = state.lastResult;
+  if (!result) return;
   const rows = result.rows || [];
-  $('clearFilters').classList.toggle('hidden', !state.filters.length);
-  $('resultMeta').textContent = `${result.rowCount ?? rows.length} row(s)${result.truncated ? ' · first 500 shown' : ''}${result.command ? ' · '+result.command : ''}`;
+  const root = $('queryResults');
+  updateResultsFooter(result);
   if (!rows.length) { root.innerHTML = `<div class="empty-state">Query completed. ${esc(result.rowCount ?? 0)} affected row(s).</div>`; return; }
   const cols = result.fields?.length ? result.fields : Object.keys(rows[0]);
+  const start = state.page * state.pageSize;
+  const pageRows = rows.slice(start, start + state.pageSize);
+  const canEdit = Boolean(activeConnection() && activeConnection().type !== 'redis');
   closeFilterPopover();
-  root.innerHTML = `<div class="table-wrap"><table><thead><tr>${cols.map(col => { const active = state.filters.some(f => f.column === col); return `<th><span class="th-label">${esc(col)}</span><button type="button" class="filter-btn${active ? ' active' : ''}" data-filter="${esc(col)}" title="Filter ${esc(col)}">${FILTER_ICON}</button></th>`; }).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${cols.map(c => `<td title="${esc(formatCell(row[c]))}">${esc(formatCell(row[c]))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  const head = `${canEdit ? '<th class="row-edit-head"></th>' : ''}${cols.map(col => { const active = state.filters.some(f => f.column === col); return `<th><span class="th-label">${esc(col)}</span><button type="button" class="filter-btn${active ? ' active' : ''}" data-filter="${esc(col)}" title="Filter ${esc(col)}">${FILTER_ICON}</button></th>`; }).join('')}`;
+  const body = pageRows.map((row, index) => `<tr>${canEdit ? `<td class="row-edit"><button type="button" class="row-edit-btn" data-row="${start + index}" title="Edit row">✎</button></td>` : ''}${cols.map(c => `<td title="${esc(formatCell(row[c]))}">${esc(formatCell(row[c]))}</td>`).join('')}</tr>`).join('');
+  root.innerHTML = `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
   root.querySelectorAll('[data-filter]').forEach(btn => btn.addEventListener('click', e => { e.stopPropagation(); openFilterPopover(btn, btn.dataset.filter); }));
+  root.querySelectorAll('[data-row]').forEach(btn => btn.addEventListener('click', e => { e.stopPropagation(); openRowEditor(Number(btn.dataset.row)).catch(error => notify(error.message, true)); }));
+}
+function renderResults(result) {
+  state.lastResult = result;
+  const rows = result.rows || [];
+  $('exportCsv').disabled = !rows.length; $('exportJson').disabled = !rows.length;
+  $('clearFilters').classList.toggle('hidden', !state.filters.length);
+  $('resultMeta').textContent = `${result.rowCount ?? rows.length} row(s)${result.truncated ? ' · first 500 shown' : ''}${result.command ? ' · '+result.command : ''}`;
+  renderPage();
+}
+function closeRowEdit() { state.rowEdit = null; $('rowEditFields').innerHTML = ''; $('rowEditError').textContent = ''; $('rowEditBackdrop').classList.add('hidden'); }
+async function openRowEditor(rowIndex) {
+  const c = activeConnection();
+  if (!c || c.type === 'redis') return;
+  const result = state.lastResult;
+  const row = result?.rows?.[rowIndex];
+  if (!row) return;
+  const source = parseFromTarget(state.baseSql || state.editor.state.doc.toString());
+  if (!source) { notify('This query cannot be edited. Use a SELECT from a single table.', true); return; }
+  const info = await request('database.tableInfo', { id: c.id, schema: source.schema, table: source.table });
+  const resultCols = result.fields?.length ? result.fields : Object.keys(row);
+  const columns = resultCols.filter(col => info.columns.includes(col));
+  if (!columns.length) { notify('No editable columns were found for this table.', true); return; }
+  const missingKey = info.primaryKey.filter(col => !resultCols.includes(col));
+  if (missingKey.length) { notify(`Include the primary key column(s) in the query: ${missingKey.join(', ')}.`, true); return; }
+  state.rowEdit = { rowIndex, row, source, info, columns };
+  $('rowEditTitle').textContent = `Edit ${source.schema ? source.schema + '.' : ''}${source.table}`;
+  $('rowEditNote').textContent = info.primaryKey.length
+    ? `Matched by primary key: ${info.primaryKey.join(', ')}.`
+    : 'This table has no primary key; the row will be matched by all original values.';
+  $('rowEditFields').innerHTML = columns.map(col => {
+    const isNull = row[col] === null;
+    const value = isNull ? '' : formatCell(row[col]);
+    return `<div class="row-field"><span class="row-field-name">${esc(col)}</span><div class="row-field-control"><input data-col="${esc(col)}" value="${esc(value)}" ${isNull ? 'disabled' : ''}/><label class="null-toggle"><input type="checkbox" data-null="${esc(col)}" ${isNull ? 'checked' : ''}/> NULL</label></div></div>`;
+  }).join('');
+  $('rowEditFields').querySelectorAll('[data-null]').forEach(box => box.addEventListener('change', () => {
+    const input = box.closest('.row-field-control')?.querySelector('input[data-col]');
+    if (input) input.disabled = box.checked;
+  }));
+  $('rowEditBackdrop').classList.remove('hidden');
+  const first = $('rowEditFields').querySelector('input[data-col]:not(:disabled)');
+  if (first) first.focus();
+}
+async function saveRowEdit(event) {
+  event?.preventDefault?.();
+  const edit = state.rowEdit; if (!edit) return;
+  const c = activeConnection(); if (!c) return;
+  const values = {}, key = {};
+  for (const field of $('rowEditFields').querySelectorAll('.row-field')) {
+    const input = field.querySelector('input[data-col]');
+    const nullBox = field.querySelector('input[data-null]');
+    const col = input.dataset.col;
+    const nextNull = Boolean(nullBox?.checked);
+    const previous = edit.row[col] ?? null;
+    let changed;
+    if (previous === null) changed = !nextNull;
+    else if (nextNull) changed = true;
+    else changed = formatCell(previous) !== String(input.value);
+    if (changed) values[col] = nextNull ? null : input.value;
+  }
+  if (!Object.keys(values).length) { closeRowEdit(); return; }
+  for (const col of (edit.info.primaryKey.length ? edit.info.primaryKey : edit.columns)) key[col] = edit.row[col] ?? null;
+  $('rowEditError').textContent = '';
+  try {
+    const result = await request('database.update', { id: c.id, schema: edit.source.schema, table: edit.source.table, values, key });
+    closeRowEdit();
+    state.rerun = true; state.preservePage = true;
+    await runQuery();
+    notify(`Row updated (${result.rowCount} affected).`);
+  } catch (error) {
+    $('rowEditError').textContent = error.message;
+  }
 }
 async function exportResult(format) {
   const result = state.lastResult; if (!result?.rows?.length) return;
@@ -172,7 +286,9 @@ function formatCell(value) { if (value === null) return 'NULL'; if (value === un
 async function runQuery() {
   const c = activeConnection(); if (!c) return;
   const sqlText = state.editor.state.doc.toString().trim(); if (!sqlText) return;
-  if (!state.applyingFilter) { state.baseSql = sqlText; state.filters = []; }
+  if (!state.applyingFilter && !state.rerun) { state.baseSql = sqlText; state.filters = []; }
+  if (!state.preservePage) state.page = 0;
+  state.rerun = false; state.preservePage = false;
   $('runQuery').disabled = true; $('runQuery').textContent = 'Running…';
   try { const result = await request('database.query', { id: c.id, sql: sqlText }); renderResults(result); $('connectionStatus').textContent = 'Connected'; $('connectionStatus').className = 'status online'; }
   catch (e) { $('queryResults').innerHTML = `<div class="error-panel">${esc(e.message)}</div>`; notify(e.message, true); }
@@ -299,6 +415,10 @@ $('testConnection').addEventListener('click', testConnection); $('runQuery').add
 $('clearQuery').addEventListener('click', () => state.editor.dispatch({ changes: { from: 0, to: state.editor.state.doc.length, insert: '' } }));
 $('exportCsv').addEventListener('click', () => exportResult('csv')); $('exportJson').addEventListener('click', () => exportResult('json'));
 $('clearFilters').addEventListener('click', clearFilters);
+$('prevPage').addEventListener('click', () => { if (state.page > 0) { state.page -= 1; renderPage(); } });
+$('nextPage').addEventListener('click', () => { const pages = pageCount(state.lastResult?.rows || []); if (state.page < pages - 1) { state.page += 1; renderPage(); } });
+$('pageSize').addEventListener('change', () => { state.pageSize = Number($('pageSize').value) || 100; state.page = 0; renderPage(); });
+$('closeRowEdit').addEventListener('click', closeRowEdit); $('cancelRowEdit').addEventListener('click', closeRowEdit); $('rowEditForm').addEventListener('submit', saveRowEdit);
 $('runRedis').addEventListener('click', runRedis); $('redisInput').addEventListener('keydown', e => { if (e.key === 'Enter') runRedis(); });
 $('filterApply').addEventListener('click', () => { if (state.filterColumn) applyFilter(state.filterColumn, $('filterValue').value); });
 $('filterClear').addEventListener('click', () => { if (state.filterColumn) applyFilter(state.filterColumn, ''); });

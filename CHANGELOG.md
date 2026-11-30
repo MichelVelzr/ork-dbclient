@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Added inline row editing: edit a result row and save it as a parameterized `UPDATE` matched by primary key.
+- Added client-side pagination in a sticky results footer, with a configurable page size.
+- The results table header now stays visible while scrolling.
+
 ## 0.2.0
 
 - Added Microsoft SQL Server (MSSQL) connections with optional TLS.

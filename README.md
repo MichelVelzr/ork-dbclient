@@ -2,7 +2,7 @@
 
 Browse and query PostgreSQL, MySQL/MariaDB/Percona, MSMySQL, SQLite and Redis from an Orca sidebar panel.
 
-Current version: `0.1.0`. This is an early release. Use a least-privilege database account and back up data before running destructive statements.  
+Current version: `0.3.0`. This is an early release. Use a least-privilege database account and back up data before running destructive statements.  
   
 ![](orca-paste-1793992160326-683f6f4e-644e-4819-a029-2b04c6e6631a.png)
 
@@ -19,6 +19,8 @@ Current version: `0.1.0`. This is an early release. Use a least-privilege databa
 - CodeMirror SQL editor with dialect-aware highlighting and completion.
 - Query results with row count, truncation notice, and CSV/JSON export through Orca's save dialog.
 - Column filters in the results table: click the funnel icon to add a `LIKE '%value%'` condition to the editor query and re-run it, combining additional filters with `AND`.
+- Row editing: click the pencil on a result row, change values, and save. Changes run as a parameterized `UPDATE` matched by the table's primary key (or by all original values when a table has no primary key).
+- Client-side pagination with a configurable page size in a footer that stays visible while scrolling; the table header is sticky.
 - Redis command console for commands such as `PING`, `INFO` and `SCAN`.
 - Optional TLS for PostgreSQL, MySQL, Microsoft SQL Server and Redis connections.
 - Self-contained UI: no CDN requests and no telemetry.

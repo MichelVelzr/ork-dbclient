@@ -1,6 +1,6 @@
 {
   "name": "Ork DBclient",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Browse and query PostgreSQL, MySQL/MariaDB/Percona, Microsoft SQL Server, SQLite and Redis from an Orca sidebar panel.",
   "license": "MIT",
