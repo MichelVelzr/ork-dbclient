@@ -110491,16 +110491,16 @@ async function tableInfo(orca, c, input) {
   const { table, schema } = readTarget(input);
   if (c.type === "postgres") {
     const pool = await getPg(orca, c);
-    const cols = await pool.query(`SELECT column_name AS name FROM information_schema.columns WHERE table_name = $1 AND ($2::text IS NULL OR table_schema = $2) ORDER BY ordinal_position`, [table, schema]);
+    const cols = await pool.query(`SELECT column_name AS name, is_nullable AS nullable, column_default AS default_value, is_identity AS identity FROM information_schema.columns WHERE table_name = $1 AND ($2::text IS NULL OR table_schema = $2) ORDER BY ordinal_position`, [table, schema]);
     const pk = await pool.query(`SELECT kcu.column_name AS name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = $1 AND ($2::text IS NULL OR tc.table_schema = $2) ORDER BY kcu.ordinal_position`, [table, schema]);
-    return { columns: cols.rows.map((r) => r.name), primaryKey: pk.rows.map((r) => r.name) };
+    return { columns: cols.rows.map((r) => r.name), primaryKey: pk.rows.map((r) => r.name), details: cols.rows.map((r) => ({ name: r.name, nullable: r.nullable === "YES", default: r.default_value ?? null, autoIncrement: r.identity === "YES" || /nextval\(/i.test(r.default_value || "") })) };
   }
   if (c.type === "mysql") {
     const db = await getMysql(orca, c);
     try {
-      const [cols] = await db.query(`SELECT column_name AS name FROM information_schema.columns WHERE table_name = ? AND table_schema = COALESCE(?, DATABASE()) ORDER BY ordinal_position`, [table, schema]);
+      const [cols] = await db.query(`SELECT column_name AS name, is_nullable AS nullable, column_default AS default_value, extra FROM information_schema.columns WHERE table_name = ? AND table_schema = COALESCE(?, DATABASE()) ORDER BY ordinal_position`, [table, schema]);
       const [pk] = await db.query(`SELECT kcu.column_name AS name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = ? AND tc.table_schema = COALESCE(?, DATABASE()) ORDER BY kcu.ordinal_position`, [table, schema]);
-      return { columns: cols.map((r) => r.name), primaryKey: pk.map((r) => r.name) };
+      return { columns: cols.map((r) => r.name), primaryKey: pk.map((r) => r.name), details: cols.map((r) => ({ name: r.name, nullable: r.nullable === "YES", default: r.default_value ?? null, autoIncrement: /auto_increment/i.test(r.extra || "") })) };
     } finally {
       await db.end();
     }
@@ -110510,18 +110510,18 @@ async function tableInfo(orca, c, input) {
     const filter = schema ? " AND TABLE_SCHEMA = @schema" : "";
     const colsRequest = pool.request().input("table", table);
     if (schema) colsRequest.input("schema", schema);
-    const cols = await colsRequest.query(`SELECT COLUMN_NAME AS name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @table${filter} ORDER BY ORDINAL_POSITION`);
+    const cols = await colsRequest.query(`SELECT COLUMN_NAME AS name, IS_NULLABLE AS nullable, COLUMN_DEFAULT AS default_value, COLUMNPROPERTY(OBJECT_ID(QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME)), COLUMN_NAME, 'IsIdentity') AS is_identity FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @table${filter} ORDER BY ORDINAL_POSITION`);
     const pkRequest = pool.request().input("table", table);
     if (schema) pkRequest.input("schema", schema);
     const pkFilter = schema ? " AND tc.TABLE_SCHEMA = @schema" : "";
     const pk = await pkRequest.query(`SELECT kcu.COLUMN_NAME AS name FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu ON tc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME AND tc.TABLE_SCHEMA = kcu.TABLE_SCHEMA AND tc.TABLE_NAME = kcu.TABLE_NAME WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_NAME = @table${pkFilter} ORDER BY kcu.ORDINAL_POSITION`);
-    return { columns: cols.recordset.map((r) => r.name), primaryKey: pk.recordset.map((r) => r.name) };
+    return { columns: cols.recordset.map((r) => r.name), primaryKey: pk.recordset.map((r) => r.name), details: cols.recordset.map((r) => ({ name: r.name, nullable: r.nullable === "YES", default: r.default_value ?? null, autoIncrement: Number(r.is_identity) === 1 })) };
   }
   if (c.type === "sqlite") {
     const db = await getSqlite(c, true);
     try {
       const rows = db.prepare(`PRAGMA table_info(${quoteId("sqlite", table)})`).all();
-      return { columns: rows.map((r) => r.name), primaryKey: rows.filter((r) => Number(r.pk) > 0).sort((a, b) => Number(a.pk) - Number(b.pk)).map((r) => r.name) };
+      return { columns: rows.map((r) => r.name), primaryKey: rows.filter((r) => Number(r.pk) > 0).sort((a, b) => Number(a.pk) - Number(b.pk)).map((r) => r.name), details: rows.map((r) => ({ name: r.name, nullable: !r.notnull && Number(r.pk) === 0, default: r.dflt_value ?? null, autoIncrement: Number(r.pk) > 0 && /int/i.test(String(r.type || "")) })) };
     } finally {
       db.close();
     }
@@ -110590,6 +110590,66 @@ async function updateRow(orca, c, input) {
     const db = await getSqlite(c);
     try {
       const result = db.prepare(`UPDATE ${target} SET ${setSql} WHERE ${whereSql}`).run(...params);
+      return { rowCount: Number(result.changes || 0) };
+    } finally {
+      db.close();
+    }
+  }
+  throw new Error("Row editing is not available for this connection type.");
+}
+async function insertRow(orca, c, input) {
+  const { table, schema } = readTarget(input);
+  const valueEntries = readColumnValues(input.values, "values");
+  const target = targetTable(c.type, schema, table);
+  const q = (name) => quoteId(c.type, name);
+  if (c.type === "postgres") {
+    const params = [];
+    const cols = valueEntries.map(([col]) => q(col)).join(", ");
+    const vals = valueEntries.map(([, value]) => value === null ? "NULL" : `$${params.push(value)}`).join(", ");
+    const result = await (await getPg(orca, c)).query(`INSERT INTO ${target} (${cols}) VALUES (${vals})`, params);
+    return { rowCount: Number(result.rowCount || 0) };
+  }
+  if (c.type === "mysql") {
+    const params = [];
+    const cols = valueEntries.map(([col]) => q(col)).join(", ");
+    const vals = valueEntries.map(([, value]) => {
+      if (value === null) return "NULL";
+      params.push(value);
+      return "?";
+    }).join(", ");
+    const db = await getMysql(orca, c);
+    try {
+      const [result] = await db.query(`INSERT INTO ${target} (${cols}) VALUES (${vals})`, params);
+      return { rowCount: Number(result.affectedRows || 0) };
+    } finally {
+      await db.end();
+    }
+  }
+  if (c.type === "mssql") {
+    const request = (await getMssql(orca, c)).request();
+    let n = 0;
+    const param = (value) => {
+      const name = `p${++n}`;
+      request.input(name, value);
+      return `@${name}`;
+    };
+    const cols = valueEntries.map(([col]) => q(col)).join(", ");
+    const vals = valueEntries.map(([, value]) => value === null ? "NULL" : param(value)).join(", ");
+    const result = await request.query(`INSERT INTO ${target} (${cols}) VALUES (${vals})`);
+    const affected = Array.isArray(result.rowsAffected) ? result.rowsAffected.reduce((sum, value) => sum + Number(value || 0), 0) : 0;
+    return { rowCount: affected };
+  }
+  if (c.type === "sqlite") {
+    const params = [];
+    const cols = valueEntries.map(([col]) => q(col)).join(", ");
+    const vals = valueEntries.map(([, value]) => {
+      if (value === null) return "NULL";
+      params.push(value);
+      return "?";
+    }).join(", ");
+    const db = await getSqlite(c);
+    try {
+      const result = db.prepare(`INSERT INTO ${target} (${cols}) VALUES (${vals})`).run(...params);
       return { rowCount: Number(result.changes || 0) };
     } finally {
       db.close();
@@ -110681,6 +110741,11 @@ async function activate(orca) {
     const c = (await readConnections(orca)).find((x) => x.id === input.id);
     if (!c) throw new Error("Connection not found");
     return await updateRow(orca, c, input);
+  });
+  handle(orca, "database.insert", async (input) => {
+    const c = (await readConnections(orca)).find((x) => x.id === input.id);
+    if (!c) throw new Error("Connection not found");
+    return await insertRow(orca, c, input);
   });
   handle(orca, "redis.command", async ({ id, command }) => {
     const c = (await readConnections(orca)).find((x) => x.id === id);

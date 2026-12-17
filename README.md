@@ -2,7 +2,7 @@
 
 Browse and query PostgreSQL, MySQL/MariaDB/Percona, MSMySQL, SQLite and Redis from an Orca sidebar panel.
 
-Current version: `0.3.0`. This is an early release. Use a least-privilege database account and back up data before running destructive statements.  
+Current version: `0.4.0`. This is an early release. Use a least-privilege database account and back up data before running destructive statements.  
   
 ![](orca-paste-1793992160326-683f6f4e-644e-4819-a029-2b04c6e6631a.png)
 
@@ -20,6 +20,7 @@ Current version: `0.3.0`. This is an early release. Use a least-privilege databa
 - Query results with row count, truncation notice, and CSV/JSON export through Orca's save dialog.
 - Column filters in the results table: click the funnel icon to add a `LIKE '%value%'` condition to the editor query and re-run it, combining additional filters with `AND`.
 - Row editing: click the pencil on a result row, change values, and save. Changes run as a parameterized `UPDATE` matched by the table's primary key (or by all original values when a table has no primary key).
+- New and duplicated rows: use **＋ Row** to insert a new row with the table's columns, or the duplicate icon on a result row to prefill an `INSERT`. Both forms show a **live SQL preview** of the statement being built at the bottom.
 - Client-side pagination with a configurable page size in a footer that stays visible while scrolling; the table header is sticky.
 - Redis command console for commands such as `PING`, `INFO` and `SCAN`.
 - Optional TLS for PostgreSQL, MySQL, Microsoft SQL Server and Redis connections.
@@ -116,8 +117,8 @@ For vulnerability reporting and the full data-handling notes, see [SECURITY.md](
 
 ## Limitations
 
-- Results are capped at 500 rows. There is no pagination yet.
-- No schema mutation UI, data import, query history or query cancellation.
+- Results are capped at 500 rows per query; the panel paginates the returned rows client-side.
+- No schema editor (DDL), bulk data import, query history or query cancellation.
 - No SSH tunneling. Allow the Orca machine's IP through your database firewall instead.
 - Redis keys are browsed with the console (`SCAN`); there is no key tree.
 - SQLite depends on `node:sqlite`. If the Orca-bundled Node.js does not expose it, SQLite connections report a clear runtime error.

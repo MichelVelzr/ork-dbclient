@@ -38,6 +38,7 @@ function showConnection() {
   $('connectionStatus').textContent = 'Saved'; $('connectionStatus').className = 'status';
   document.querySelector('[data-tab="redis"]').classList.toggle('hidden', c.type !== 'redis');
   document.querySelector('[data-tab="query"]').classList.toggle('hidden', c.type === 'redis');
+  $('newRow').disabled = c.type === 'redis';
   if (c.type === 'redis') activateTab('redis'); else activateTab('query');
   if (state.editor) {
     const lang = c.type === 'postgres' ? PostgreSQL : c.type === 'sqlite' ? SQLite : c.type === 'mysql' ? MySQL : c.type === 'mssql' ? MSSQL : MariaSQL;
@@ -198,78 +199,164 @@ function renderPage() {
   const canEdit = Boolean(activeConnection() && activeConnection().type !== 'redis');
   closeFilterPopover();
   const head = `${canEdit ? '<th class="row-edit-head"></th>' : ''}${cols.map(col => { const active = state.filters.some(f => f.column === col); return `<th><span class="th-label">${esc(col)}</span><button type="button" class="filter-btn${active ? ' active' : ''}" data-filter="${esc(col)}" title="Filter ${esc(col)}">${FILTER_ICON}</button></th>`; }).join('')}`;
-  const body = pageRows.map((row, index) => `<tr>${canEdit ? `<td class="row-edit"><button type="button" class="row-edit-btn" data-row="${start + index}" title="Edit row">✎</button></td>` : ''}${cols.map(c => `<td title="${esc(formatCell(row[c]))}">${esc(formatCell(row[c]))}</td>`).join('')}</tr>`).join('');
+  const body = pageRows.map((row, index) => `<tr>${canEdit ? `<td class="row-edit"><button type="button" class="row-edit-btn" data-row="${start + index}" title="Edit row">✎</button><button type="button" class="row-edit-btn" data-copy-row="${start + index}" title="Duplicate row">⧉</button></td>` : ''}${cols.map(c => `<td title="${esc(formatCell(row[c]))}">${esc(formatCell(row[c]))}</td>`).join('')}</tr>`).join('');
   root.innerHTML = `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
   root.querySelectorAll('[data-filter]').forEach(btn => btn.addEventListener('click', e => { e.stopPropagation(); openFilterPopover(btn, btn.dataset.filter); }));
   root.querySelectorAll('[data-row]').forEach(btn => btn.addEventListener('click', e => { e.stopPropagation(); openRowEditor(Number(btn.dataset.row)).catch(error => notify(error.message, true)); }));
+  root.querySelectorAll('[data-copy-row]').forEach(btn => btn.addEventListener('click', e => { e.stopPropagation(); openRowInsert(Number(btn.dataset.copyRow)).catch(error => notify(error.message, true)); }));
 }
 function renderResults(result) {
   state.lastResult = result;
   const rows = result.rows || [];
   $('exportCsv').disabled = !rows.length; $('exportJson').disabled = !rows.length;
+  $('newRow').disabled = !(activeConnection() && activeConnection().type !== 'redis');
   $('clearFilters').classList.toggle('hidden', !state.filters.length);
   $('resultMeta').textContent = `${result.rowCount ?? rows.length} row(s)${result.truncated ? ' · first 500 shown' : ''}${result.command ? ' · '+result.command : ''}`;
   renderPage();
 }
-function closeRowEdit() { state.rowEdit = null; $('rowEditFields').innerHTML = ''; $('rowEditError').textContent = ''; $('rowEditBackdrop').classList.add('hidden'); }
-async function openRowEditor(rowIndex) {
+function closeRowEdit() { state.rowEdit = null; $('rowEditFields').innerHTML = ''; $('rowEditError').textContent = ''; $('rowEditPreview').textContent = ''; $('rowEditPreviewWrap').classList.add('hidden'); $('rowEditBackdrop').classList.add('hidden'); }
+function rowFormTarget(edit) {
+  const schema = edit.source.schema ? `${quoteIdent(edit.source.schema)}.` : '';
+  return `${schema}${quoteIdent(edit.source.table)}`;
+}
+function sqlPreviewValue(value) {
+  if (value === null) return 'NULL';
+  if (typeof value === 'object') return sqlLiteral(JSON.stringify(value));
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return sqlLiteral(value);
+}
+function collectRowFormValues() {
+  const edit = state.rowEdit; if (!edit) return [];
+  const entries = [];
+  for (const field of $('rowEditFields').querySelectorAll('.row-field')) {
+    const input = field.querySelector('input[data-col]');
+    if (!input) continue;
+    const nullBox = field.querySelector('input[data-null]');
+    const col = input.dataset.col;
+    const isAuto = field.dataset.auto === '1';
+    const nextNull = Boolean(nullBox?.checked);
+    if (isAuto && !nextNull) continue;
+    if (edit.mode === 'edit') {
+      const previous = edit.row[col] ?? null;
+      if (previous === null) { if (!nextNull) entries.push([col, input.value]); continue; }
+      if (nextNull) { entries.push([col, null]); continue; }
+      if (formatCell(previous) !== String(input.value)) entries.push([col, input.value]);
+      continue;
+    }
+    if (nextNull) { entries.push([col, null]); continue; }
+    if (String(input.value).length) entries.push([col, input.value]);
+  }
+  return entries;
+}
+function updateRowPreview() {
+  const edit = state.rowEdit; if (!edit) return;
+  const target = rowFormTarget(edit);
+  const entries = collectRowFormValues();
+  let sql;
+  if (edit.mode === 'edit') {
+    if (!entries.length) sql = '-- No changes yet';
+    else {
+      const set = entries.map(([col, value]) => `${quoteIdent(col)} = ${sqlPreviewValue(value)}`).join(', ');
+      const keyCols = edit.info.primaryKey.length ? edit.info.primaryKey : edit.columns;
+      const where = keyCols.map(col => { const value = edit.row[col] ?? null; return value === null ? `${quoteIdent(col)} IS NULL` : `${quoteIdent(col)} = ${sqlPreviewValue(value)}`; }).join(' AND ');
+      sql = `UPDATE ${target} SET ${set} WHERE ${where};`;
+    }
+  } else if (!entries.length) {
+    sql = `-- Fill at least one field to insert into ${target}`;
+  } else {
+    const cols = entries.map(([col]) => quoteIdent(col)).join(', ');
+    const vals = entries.map(([, value]) => sqlPreviewValue(value)).join(', ');
+    sql = `INSERT INTO ${target} (${cols}) VALUES (${vals});`;
+  }
+  $('rowEditPreview').textContent = sql;
+}
+async function openRowForm(mode, rowIndex) {
   const c = activeConnection();
   if (!c || c.type === 'redis') return;
   const result = state.lastResult;
-  const row = result?.rows?.[rowIndex];
-  if (!row) return;
+  const row = rowIndex == null ? null : result?.rows?.[rowIndex];
+  if (mode !== 'insert' && !row) return;
   const source = parseFromTarget(state.baseSql || state.editor.state.doc.toString());
   if (!source) { notify('This query cannot be edited. Use a SELECT from a single table.', true); return; }
   const info = await request('database.tableInfo', { id: c.id, schema: source.schema, table: source.table });
-  const resultCols = result.fields?.length ? result.fields : Object.keys(row);
-  const columns = resultCols.filter(col => info.columns.includes(col));
-  if (!columns.length) { notify('No editable columns were found for this table.', true); return; }
-  const missingKey = info.primaryKey.filter(col => !resultCols.includes(col));
-  if (missingKey.length) { notify(`Include the primary key column(s) in the query: ${missingKey.join(', ')}.`, true); return; }
-  state.rowEdit = { rowIndex, row, source, info, columns };
-  $('rowEditTitle').textContent = `Edit ${source.schema ? source.schema + '.' : ''}${source.table}`;
-  $('rowEditNote').textContent = info.primaryKey.length
-    ? `Matched by primary key: ${info.primaryKey.join(', ')}.`
-    : 'This table has no primary key; the row will be matched by all original values.';
+  const details = info.details?.length ? info.details : info.columns.map(name => ({ name }));
+  const detailsByName = new Map(details.map(d => [d.name, d]));
+  let columns;
+  if (mode === 'edit') {
+    const resultCols = result.fields?.length ? result.fields : Object.keys(row);
+    columns = resultCols.filter(col => info.columns.includes(col));
+    if (!columns.length) { notify('No editable columns were found for this table.', true); return; }
+    const missingKey = info.primaryKey.filter(col => !resultCols.includes(col));
+    if (missingKey.length) { notify(`Include the primary key column(s) in the query: ${missingKey.join(', ')}.`, true); return; }
+  } else {
+    columns = details.map(d => d.name);
+    if (!columns.length) { notify('No columns were found for this table.', true); return; }
+  }
+  state.rowEdit = { mode, rowIndex, row, source, info, columns, details };
+  const prefix = source.schema ? source.schema + '.' : '';
+  $('rowEditEyebrow').textContent = mode === 'insert' ? 'NEW ROW' : mode === 'copy' ? 'DUPLICATE ROW' : 'EDIT ROW';
+  $('rowEditTitle').textContent = mode === 'insert' ? `New row in ${prefix}${source.table}` : mode === 'copy' ? `Duplicate row in ${prefix}${source.table}` : `Edit ${prefix}${source.table}`;
+  $('saveRowEdit').textContent = mode === 'edit' ? 'Save changes' : 'Insert row';
+  $('rowEditNote').textContent = mode === 'insert'
+    ? 'Leave a field empty to use its default. Mark NULL to insert an explicit NULL.'
+    : mode === 'copy'
+      ? 'Values were copied from the selected row. Adjust them before inserting.'
+      : (info.primaryKey.length ? `Matched by primary key: ${info.primaryKey.join(', ')}.` : 'This table has no primary key; the row will be matched by all original values.');
   $('rowEditFields').innerHTML = columns.map(col => {
-    const isNull = row[col] === null;
-    const value = isNull ? '' : formatCell(row[col]);
-    return `<div class="row-field"><span class="row-field-name">${esc(col)}</span><div class="row-field-control"><input data-col="${esc(col)}" value="${esc(value)}" ${isNull ? 'disabled' : ''}/><label class="null-toggle"><input type="checkbox" data-null="${esc(col)}" ${isNull ? 'checked' : ''}/> NULL</label></div></div>`;
+    const detail = detailsByName.get(col) || {};
+    const isAuto = mode !== 'edit' && Boolean(detail.autoIncrement);
+    const hasOriginal = row && Object.prototype.hasOwnProperty.call(row, col);
+    const isNull = hasOriginal && row[col] === null;
+    const value = hasOriginal && !isNull && !isAuto ? formatCell(row[col]) : '';
+    const disabled = isNull || isAuto;
+    const placeholder = isAuto ? 'auto' : '';
+    return `<div class="row-field" data-auto="${isAuto ? '1' : '0'}"><span class="row-field-name">${esc(col)}${isAuto ? ' <span class="optional">(auto)</span>' : ''}</span><div class="row-field-control"><input data-col="${esc(col)}" value="${esc(value)}" placeholder="${placeholder}" ${disabled ? 'disabled' : ''}/><label class="null-toggle"><input type="checkbox" data-null="${esc(col)}" ${isNull ? 'checked' : ''} ${isAuto ? 'disabled' : ''}/> NULL</label></div></div>`;
   }).join('');
+  $('rowEditFields').querySelectorAll('input').forEach(input => input.addEventListener('input', updateRowPreview));
   $('rowEditFields').querySelectorAll('[data-null]').forEach(box => box.addEventListener('change', () => {
     const input = box.closest('.row-field-control')?.querySelector('input[data-col]');
     if (input) input.disabled = box.checked;
+    updateRowPreview();
   }));
+  $('rowEditError').textContent = '';
+  $('rowEditPreviewWrap').classList.remove('hidden');
+  updateRowPreview();
   $('rowEditBackdrop').classList.remove('hidden');
   const first = $('rowEditFields').querySelector('input[data-col]:not(:disabled)');
   if (first) first.focus();
 }
+async function openRowEditor(rowIndex) { await openRowForm('edit', rowIndex); }
+async function openRowInsert(rowIndex) { await openRowForm(rowIndex == null ? 'insert' : 'copy', rowIndex); }
 async function saveRowEdit(event) {
   event?.preventDefault?.();
   const edit = state.rowEdit; if (!edit) return;
   const c = activeConnection(); if (!c) return;
-  const values = {}, key = {};
-  for (const field of $('rowEditFields').querySelectorAll('.row-field')) {
-    const input = field.querySelector('input[data-col]');
-    const nullBox = field.querySelector('input[data-null]');
-    const col = input.dataset.col;
-    const nextNull = Boolean(nullBox?.checked);
-    const previous = edit.row[col] ?? null;
-    let changed;
-    if (previous === null) changed = !nextNull;
-    else if (nextNull) changed = true;
-    else changed = formatCell(previous) !== String(input.value);
-    if (changed) values[col] = nextNull ? null : input.value;
-  }
-  if (!Object.keys(values).length) { closeRowEdit(); return; }
-  for (const col of (edit.info.primaryKey.length ? edit.info.primaryKey : edit.columns)) key[col] = edit.row[col] ?? null;
+  const entries = collectRowFormValues();
   $('rowEditError').textContent = '';
+  if (edit.mode === 'edit') {
+    if (!entries.length) { closeRowEdit(); return; }
+    const values = Object.fromEntries(entries);
+    const key = {};
+    for (const col of (edit.info.primaryKey.length ? edit.info.primaryKey : edit.columns)) key[col] = edit.row[col] ?? null;
+    try {
+      const result = await request('database.update', { id: c.id, schema: edit.source.schema, table: edit.source.table, values, key });
+      closeRowEdit();
+      state.rerun = true; state.preservePage = true;
+      await runQuery();
+      notify(`Row updated (${result.rowCount} affected).`);
+    } catch (error) {
+      $('rowEditError').textContent = error.message;
+    }
+    return;
+  }
+  if (!entries.length) { $('rowEditError').textContent = 'Fill at least one field.'; return; }
+  const values = Object.fromEntries(entries);
   try {
-    const result = await request('database.update', { id: c.id, schema: edit.source.schema, table: edit.source.table, values, key });
+    const result = await request('database.insert', { id: c.id, schema: edit.source.schema, table: edit.source.table, values });
     closeRowEdit();
     state.rerun = true; state.preservePage = true;
     await runQuery();
-    notify(`Row updated (${result.rowCount} affected).`);
+    notify(`Row inserted (${result.rowCount} affected).`);
   } catch (error) {
     $('rowEditError').textContent = error.message;
   }
@@ -419,6 +506,7 @@ $('prevPage').addEventListener('click', () => { if (state.page > 0) { state.page
 $('nextPage').addEventListener('click', () => { const pages = pageCount(state.lastResult?.rows || []); if (state.page < pages - 1) { state.page += 1; renderPage(); } });
 $('pageSize').addEventListener('change', () => { state.pageSize = Number($('pageSize').value) || 100; state.page = 0; renderPage(); });
 $('closeRowEdit').addEventListener('click', closeRowEdit); $('cancelRowEdit').addEventListener('click', closeRowEdit); $('rowEditForm').addEventListener('submit', saveRowEdit);
+$('newRow').addEventListener('click', () => openRowInsert().catch(error => notify(error.message, true)));
 $('runRedis').addEventListener('click', runRedis); $('redisInput').addEventListener('keydown', e => { if (e.key === 'Enter') runRedis(); });
 $('filterApply').addEventListener('click', () => { if (state.filterColumn) applyFilter(state.filterColumn, $('filterValue').value); });
 $('filterClear').addEventListener('click', () => { if (state.filterColumn) applyFilter(state.filterColumn, ''); });

@@ -26,7 +26,7 @@
           <section id="queryTab" class="tab-content">
             <div class="editor-toolbar"><span>QUERY.SQL</span><div><button id="clearQuery" class="ghost">Clear</button><button id="runQuery" class="run">▶ Run query</button></div></div>
             <div id="sqlEditor" class="sql-editor"><textarea id="sqlInput" spellcheck="false">SELECT 1;</textarea></div>
-            <div class="results-heading"><strong>Results</strong><div class="result-actions"><span id="resultMeta" class="muted">Run a query to see results</span><button id="clearFilters" class="ghost hidden">Clear filters</button><button id="exportCsv" class="ghost" disabled>CSV</button><button id="exportJson" class="ghost" disabled>JSON</button></div></div>
+            <div class="results-heading"><strong>Results</strong><div class="result-actions"><span id="resultMeta" class="muted">Run a query to see results</span><button id="newRow" class="ghost" disabled title="Insert a new row">＋ Row</button><button id="clearFilters" class="ghost hidden">Clear filters</button><button id="exportCsv" class="ghost" disabled>CSV</button><button id="exportJson" class="ghost" disabled>JSON</button></div></div>
             <div id="queryResults" class="results"><div class="empty-state">Query results will appear here.</div></div>
             <div id="resultsFooter" class="results-footer">
               <span id="pageRange" class="muted">0 rows</span>
@@ -81,10 +81,11 @@
     </div>
     <div id="rowEditBackdrop" class="modal-backdrop hidden">
       <form id="rowEditForm" class="modal">
-        <div class="modal-header"><div><div class="eyebrow">EDIT ROW</div><h2 id="rowEditTitle">Edit row</h2></div><button type="button" id="closeRowEdit" class="icon-button">✕</button></div>
+        <div class="modal-header"><div><div class="eyebrow" id="rowEditEyebrow">EDIT ROW</div><h2 id="rowEditTitle">Edit row</h2></div><button type="button" id="closeRowEdit" class="icon-button">✕</button></div>
         <p id="rowEditNote" class="hint"></p>
         <div id="rowEditFields" class="row-edit-fields"></div>
-        <div class="modal-actions"><button type="button" id="cancelRowEdit" class="secondary">Cancel</button><button type="submit" class="primary">Save changes</button></div>
+        <div id="rowEditPreviewWrap" class="row-edit-preview hidden"><div class="eyebrow">SQL PREVIEW</div><pre id="rowEditPreview" class="sql-preview"></pre></div>
+        <div class="modal-actions"><button type="button" id="cancelRowEdit" class="secondary">Cancel</button><button type="submit" id="saveRowEdit" class="primary">Save changes</button></div>
         <div id="rowEditError" class="form-error"></div>
       </form>
     </div>

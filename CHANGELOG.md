@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- Added a **＋ Row** action to insert new rows into the source table.
+- Added a duplicate action per result row that prefills the insert form from an existing row.
+- Both insert forms show a live SQL preview of the `INSERT` statement as values are filled in; auto-increment columns are skipped and `NULL` can be set explicitly.
+- The edit-row form now also shows a live `UPDATE` preview.
+
 ## 0.3.0
 
 - Added inline row editing: edit a result row and save it as a parameterized `UPDATE` matched by primary key.
